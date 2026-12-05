@@ -74,7 +74,42 @@ class CheckRunPaymentEntry(PaymentEntry):
 		else:
 			self.make_exchange_gain_loss_journal()
 
-		self.make_advance_gl_entries(cancel=cancel)
+		self.make_advance_gl_entries(cancel=cancel, voided_date=voided_date)  # CUSTOM CODE
+
+	def make_advance_gl_entries(
+		self,
+		entry: object | dict = None,
+		cancel: bool = 0,
+		update_outstanding: str = "Yes",
+		voided_date=None,  # CUSTOM CODE
+	):
+		"""
+		HASH: f6c7d5b1db8565799e749d575df799a4eeb6b1a8
+		REPO: https://github.com/frappe/erpnext/
+		PATH: erpnext/accounts/doctype/payment_entry/payment_entry.py
+		METHOD: make_advance_gl_entries
+
+		On a void, the advance entries are reversed at the voided date, like the payment's own
+		entries; every other caller gets ERPNext's behaviour.
+		"""
+		if not voided_date:  # CUSTOM CODE
+			return super().make_advance_gl_entries(
+				entry=entry, cancel=cancel, update_outstanding=update_outstanding
+			)
+
+		self.set_transaction_currency_and_rate()
+		gl_entries = []
+		self.add_advance_gl_entries(gl_entries, entry)
+
+		if cancel:
+			make_reverse_gl_entries(
+				gl_entries,
+				partial_cancel=True,
+				posting_date=voided_date,  # CUSTOM CODE
+				voided_date=voided_date,  # CUSTOM CODE
+			)
+		else:
+			make_gl_entries(gl_entries, update_outstanding=update_outstanding)
 
 	def set_status(self):
 		"""
