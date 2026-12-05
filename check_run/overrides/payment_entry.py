@@ -11,7 +11,6 @@ from erpnext.accounts.doctype.invoice_discounting.invoice_discounting import (
 )
 from erpnext.accounts.doctype.payment_entry.payment_entry import (
 	PaymentEntry,
-	add_regional_gl_entries,
 	get_outstanding_reference_documents,
 )
 from erpnext.accounts.general_ledger import (
@@ -27,46 +26,55 @@ from erpnext.accounts.general_ledger import (
 )
 from erpnext.accounts.doctype.accounting_dimension.accounting_dimension import get_dimensions
 from erpnext.accounts import utils as accounts_utils
-from erpnext.accounts.utils import is_immutable_ledger_enabled
+from erpnext.accounts.utils import cancel_exchange_gain_loss_journal, is_immutable_ledger_enabled
+from erpnext.controllers.budget_controller import BudgetValidation
 from frappe import _, safe_decode, scrub
 from frappe.core.doctype.file.utils import get_local_image
-from frappe.utils import comma_and, comma_or, flt, get_link_to_form, now
+from frappe.utils import cint, comma_and, comma_or, flt, get_link_to_form, now
 from frappe.utils.data import getdate
 
 
 class CheckRunPaymentEntry(PaymentEntry):
 	def make_gl_entries(self, cancel=0, adv_adj=0):
 		"""
-		HASH: 86853224c3df3089c78b09916c1d26a63bd9751e
+		HASH: f6c7d5b1db8565799e749d575df799a4eeb6b1a8
 		REPO: https://github.com/frappe/erpnext/
 		PATH: erpnext/accounts/doctype/payment_entry/payment_entry.py
 		METHOD: make_gl_entries
 
-		This method overrides both build_gl_map and make_gl_entries
+		ERPNext's own GL map (build_gl_map), posted through this module's make_gl_entries so a
+		voided payment's entries carry the voided date.
 		"""
-		if self.payment_type in ("Receive", "Pay") and not self.get("party_account_field"):
-			self.setup_party_account_field()
-		self.set_transaction_currency_and_rate()
-
-		voided_date = None
-		if self.status == "Voided":
+		voided_date = None  # CUSTOM CODE
+		if self.status == "Voided":  # CUSTOM CODE
 			# voided_date field is set via the dialog from the UI
 			voided_date = frappe.get_value(self.doctype, self.name, "voided_date") or getdate()
 			original_posting_date = self.posting_date
 			self.voided_date = self.posting_date = voided_date
 
-		gl_entries = []
-		self.add_party_gl_entries(gl_entries)
-		self.add_bank_gl_entries(gl_entries)
-		self.add_deductions_gl_entries(gl_entries)
-		self.add_tax_gl_entries(gl_entries)
-		add_regional_gl_entries(gl_entries, self)
+		try:  # CUSTOM CODE
+			gl_entries = self.build_gl_map()
 
-		gl_entries = process_gl_map(gl_entries)
-		make_gl_entries(gl_entries, cancel=cancel, adv_adj=adv_adj, voided_date=voided_date)
+			merge_entries = frappe.get_single_value("Accounts Settings", "merge_similar_account_heads")
 
-		if self.status == "Voided":
-			self.posting_date = original_posting_date
+			gl_entries = process_gl_map(gl_entries, merge_entries=merge_entries)
+			make_gl_entries(
+				gl_entries,
+				cancel=cancel,
+				adv_adj=adv_adj,
+				merge_entries=merge_entries,
+				voided_date=voided_date,  # CUSTOM CODE
+			)
+		finally:  # CUSTOM CODE
+			if voided_date:
+				self.posting_date = original_posting_date
+
+		if cancel:
+			cancel_exchange_gain_loss_journal(frappe._dict(doctype=self.doctype, name=self.name))
+		else:
+			self.make_exchange_gain_loss_journal()
+
+		self.make_advance_gl_entries(cancel=cancel)
 
 	def set_status(self):
 		"""
@@ -355,12 +363,20 @@ def make_gl_entries(
 	voided_date=None,  # CUSTOM CODE
 ):
 	"""
-	HASH: a2b6e4a1c587ce2f7e017f39944899f76e3e2f7d
+	HASH: f6c7d5b1db8565799e749d575df799a4eeb6b1a8
 	REPO: https://github.com/frappe/erpnext/
 	PATH: erpnext/accounts/general_ledger.py
 	METHOD: make_gl_entries
 	"""
 	if gl_map:
+		if (
+			not cancel
+			and not cint(frappe.get_single_value("Accounts Settings", "use_legacy_budget_controller"))
+			and gl_map[0].voucher_type != "Period Closing Voucher"
+		):
+			bud_val = BudgetValidation(gl_map=gl_map)
+			bud_val.validate()
+
 		if not cancel:
 			make_acc_dimensions_offsetting_entry(gl_map)
 			validate_accounting_period(gl_map)
@@ -401,7 +417,7 @@ def make_reverse_gl_entries(
 	voided_date=None,  # CUSTOM CODE
 ):
 	"""
-	HASH: 4436585aa07a82ab3704d8091fd99482854aa854
+	HASH: f6c7d5b1db8565799e749d575df799a4eeb6b1a8
 	REPO: https://github.com/frappe/erpnext/
 	PATH: erpnext/accounts/general_ledger.py
 	METHOD: make_reverse_gl_entries
@@ -433,13 +449,15 @@ def make_reverse_gl_entries(
 			voided_date=voided_date,  # CUSTOM CODE
 		)
 		validate_accounting_period(gl_entries)
-		check_freezing_date(gl_entries[0]["posting_date"], adv_adj)
 
 		is_opening = any(d.get("is_opening") == "Yes" for d in gl_entries)
 
-		# For reverse entries, use the posting_date parameter if provided and valid
-		# Otherwise fall back to original posting_date
-		validation_date = posting_date if posting_date else gl_entries[0]["posting_date"]
+		if immutable_ledger_enabled:
+			validation_date = posting_date or frappe.form_dict.get("posting_date") or getdate()
+		else:
+			validation_date = posting_date if posting_date else gl_entries[0]["posting_date"]
+
+		check_freezing_date(validation_date, gl_entries[0]["company"], adv_adj)
 		validate_against_pcv(is_opening, validation_date, gl_entries[0]["company"])
 
 		if partial_cancel:
@@ -465,7 +483,7 @@ def make_reverse_gl_entries(
 				)
 
 				if not immutable_ledger_enabled:
-					query = query.set(gle.is_cancelled, True)
+					query = query.set(gle.is_cancelled, 1)  # smallint column; postgres rejects boolean true
 
 				query.run()
 		else:
@@ -476,10 +494,14 @@ def make_reverse_gl_entries(
 				if not all(gle_names):
 					set_as_cancel(gl_entries[0]["voucher_type"], gl_entries[0]["voucher_no"])
 				else:
-					GLEntry = frappe.qb.DocType("GL Entry")
-					frappe.qb.update(GLEntry).set(GLEntry.is_cancelled, 1).set(GLEntry.modified, "now()").set(
-						GLEntry.modified_by, frappe.session.user
-					).where(GLEntry.name.isin([]) & (GLEntry.is_cancelled == 0)).run()
+					gle = frappe.qb.DocType("GL Entry")
+					(
+						frappe.qb.update(gle)
+						.set(gle.is_cancelled, 1)
+						.set(gle.modified, now())
+						.set(gle.modified_by, frappe.session.user)
+						.where(gle.name.isin(gle_names) & (gle.is_cancelled == 0))
+					).run()
 
 		for entry in gl_entries:
 			new_gle = copy.deepcopy(entry)
@@ -504,10 +526,12 @@ def make_reverse_gl_entries(
 
 			if immutable_ledger_enabled:
 				new_gle["is_cancelled"] = 0
-				new_gle["posting_date"] = frappe.form_dict.get("posting_date") or getdate()
+				new_gle["posting_date"] = posting_date or frappe.form_dict.get("posting_date") or getdate()
+			elif posting_date:
+				new_gle["posting_date"] = posting_date
 
-			if new_gle["debit"] or new_gle["credit"]:
-				make_entry(new_gle, adv_adj, "Yes")
+			if any([debit, credit, debit_in_account_currency, credit_in_account_currency]):
+				make_entry(new_gle, adv_adj, "Yes", from_reversal=True)
 
 
 def tax_payable_gl_entries(gl_entries, company=None):
@@ -605,7 +629,7 @@ def create_payment_ledger_entry(
 	voided_date=None,  # CUSTOM CODE
 ):
 	"""
-	HASH: 8c7a313a38dfe38c9e35ca41e91389bcfaed2404
+	HASH: f6c7d5b1db8565799e749d575df799a4eeb6b1a8
 	REPO: https://github.com/frappe/erpnext/
 	PATH: erpnext/accounts/utils.py
 	METHOD: create_payment_ledger_entry
@@ -628,6 +652,7 @@ def create_payment_ledger_entry(
 				else:
 					ple.delinked = 0
 					ple.posting_date = frappe.form_dict.get("posting_date") or getdate()
+				ple.flags.ignore_links = True
 
 			ple.flags.ignore_permissions = 1
 			ple.flags.adv_adj = adv_adj
@@ -638,7 +663,7 @@ def create_payment_ledger_entry(
 
 def delink_original_entry(pl_entry, partial_cancel=False, voided_date=None):  # CUSTOM CODE
 	"""
-	HASH: 8c7a313a38dfe38c9e35ca41e91389bcfaed2404
+	HASH: f6c7d5b1db8565799e749d575df799a4eeb6b1a8
 	REPO: https://github.com/frappe/erpnext/
 	PATH: erpnext/accounts/utils.py
 	METHOD: delink_original_entry
@@ -686,7 +711,7 @@ def delink_original_entry(pl_entry, partial_cancel=False, voided_date=None):  # 
 			query = query.where(ple.voucher_detail_no == pl_entry.voucher_detail_no)
 
 		if not voided_date:  # CUSTOM CODE
-			query = query.set(ple.delinked, True)
+			query = query.set(ple.delinked, 1)  # smallint column; postgres rejects boolean true
 
 		query.run()
 

@@ -6,7 +6,9 @@ from erpnext.accounts.doctype.accounting_dimension.accounting_dimension import (
 	get_accounting_dimensions,
 )
 from erpnext.accounts.doctype.sales_invoice.sales_invoice import SalesInvoice
+from erpnext.accounts.doctype.sales_invoice.services.gl_composer import SalesInvoiceGLComposer
 from erpnext.accounts.party import get_due_date
+from erpnext.accounts.services.taxes import TaxService
 from erpnext.accounts.utils import get_account_currency
 from check_run.overrides.payment_entry import (
 	create_payment_ledger_entry,
@@ -115,41 +117,62 @@ class CheckRunSalesInvoice(SalesInvoice):
 			update_outstanding=update_outstanding,
 		)
 
-	def make_tax_gl_entries(self, gl_entries):
+	def get_gl_entries(self, inventory_account_map=None):
 		"""
-		HASH: 0e64acb0fa04042268805e11fa4f7b4a082708aa
+		HASH: f6c7d5b1db8565799e749d575df799a4eeb6b1a8
 		REPO: https://github.com/frappe/erpnext/
 		PATH: erpnext/accounts/doctype/sales_invoice/sales_invoice.py
+		METHOD: get_gl_entries
+		"""
+		return CheckRunSalesInvoiceGLComposer(self).compose(inventory_account_map)
+
+
+class CheckRunSalesInvoiceGLComposer(SalesInvoiceGLComposer):
+	def make_tax_gl_entries(self, gl_entries):
+		"""
+		HASH: f6c7d5b1db8565799e749d575df799a4eeb6b1a8
+		REPO: https://github.com/frappe/erpnext/
+		PATH: erpnext/accounts/doctype/sales_invoice/services/gl_composer.py
 		METHOD: make_tax_gl_entries
 		"""
+		doc = self.doc
+		tax_service = TaxService(doc)
 		enable_discount_accounting = cint(
-			frappe.db.get_single_value("Selling Settings", "enable_discount_accounting")
+			frappe.get_single_value("Selling Settings", "enable_discount_accounting")
 		)
 
-		accounting_dimensions = get_accounting_dimensions()
-		for tax in self.get("taxes"):
-			amount, base_amount = self.get_tax_amounts(tax, enable_discount_accounting)
+		accounting_dimensions = get_accounting_dimensions()  # CUSTOM CODE
+		for tax in doc.get("taxes"):
+			amount, base_amount = tax_service.get_tax_amounts(tax, enable_discount_accounting)
+
 			if flt(tax.base_tax_amount_after_discount_amount):
 				account_currency = get_account_currency(tax.account_head)
-				track_tax_payable = is_tax_payable_account(self.company, tax.account_head)
-				dimensions = {d: tax.get(d) for d in accounting_dimensions if d != "cost_center"}
+				track_tax_payable = is_tax_payable_account(doc.company, tax.account_head)  # CUSTOM CODE
+				dimensions = {
+					d: tax.get(d) for d in accounting_dimensions if d != "cost_center"
+				}  # CUSTOM CODE
 				gl_entries.append(
 					self.get_gl_dict(
 						{
 							"account": tax.account_head,
-							"against": self.customer,
+							"against": doc.customer,
 							"credit": flt(base_amount, tax.precision("tax_amount_after_discount_amount")),
-							"credit_in_account_currency": (
-								flt(base_amount, tax.precision("base_tax_amount_after_discount_amount"))
-								if account_currency == self.company_currency
-								else flt(amount, tax.precision("tax_amount_after_discount_amount"))
+							"credit_in_account_currency": self._get_amount_in_account_currency(
+								account_currency,
+								flt(base_amount, tax.precision("base_tax_amount_after_discount_amount")),
+								flt(amount, tax.precision("tax_amount_after_discount_amount")),
+							),
+							"credit_in_transaction_currency": flt(
+								amount, tax.precision("tax_amount_after_discount_amount")
 							),
 							"cost_center": tax.cost_center,
+							# CUSTOM CODE: a tax row paid to a party is tracked against that row
 							"party_type": tax.party_type if track_tax_payable else None,
 							"party": tax.party if track_tax_payable else None,
 							"against_voucher": tax.name if track_tax_payable else None,
 							"against_voucher_type": ("Sales Taxes and Charges" if track_tax_payable else None),
 							**dimensions,
+							# END CUSTOM CODE
 						},
 						account_currency,
 						item=tax,
